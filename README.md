@@ -266,6 +266,45 @@ Student checkpoints carry their own joint names.
 Run the integration checks with `python -m unittest discover -s tests -p test_sim2sim.py`
 after setting `UNITREE_MUJOCO_DIR`.
 
+### MuJoCo sensor inspection
+
+The Python ray caster uses MuJoCo geometry group 2 for terrain. Its hit-point
+outputs and pixel loss model follow [mujoco_ray_caster](https://github.com/Albusgive/mujoco_ray_caster).
+No plugin build is required. All extra displays and noise are disabled by default.
+
+```bash
+bash bilnd_depth_lab.sh sim2sim --role teacher --checkpoint deploy/teacher/exported/policy.onnx \
+    --terrain course --level 5 --headless --video --show_heightmap
+
+bash bilnd_depth_lab.sh sim2sim --role student --checkpoint deploy/student/exported/policy.onnx \
+    --terrain course --level 5 --headless --video --show_rays --save_sensors --sensor_stride 10
+```
+
+- `--show_heightmap` draws 187 terrain samples in the viewer or video. Green
+  marks nominal ground height, red higher surfaces and blue lower ones.
+  On Student this runs an extra diagnostic scan outside the actor inputs.
+- `--show_rays` draws a subset of Student camera rays to clean terrain hits.
+  The video inset always shows the newest depth image used by Student.
+- `--depth_gaussian 0.02` adds Gaussian noise with a 2 cm standard deviation.
+  `--depth_uniform 0.01` adds uniform noise between -1 and +1 cm.
+  `--depth_dropout 0.1` zeros 10% of valid pixels on average. These options
+  affect Student inference, including the three-frame history. Noise uses an
+  independent generator initialized with `--seed`. Misses stay at 3 m.
+- Blind runs without either sensor. Drawing adds no collision geometry.
+
+`--save_sensors` writes `args.json` and compressed NumPy frames under
+`logs/sim2sim/<run>/` even without video. Frame numbers are zero-based policy
+steps. The default stride of 10 records at 5 Hz. Use 1 for every step.
+Each frame contains pre-action `time_s`, `qpos` and the sampled sensor fields:
+
+| Fields | Layout and units |
+| --- | --- |
+| `scan_profile`, `scan_valid` | 11 × 17, clipped pelvis height minus terrain height minus 0.78 m, and hit mask |
+| `camera_clean`, `camera_depth` | 38 × 64 optical-axis depth in metres before and after noise. Divide by 3 for the Student input |
+| `camera_valid`, `camera_lost` | Geometric hit mask and simulated dropout mask |
+| `scan_pos_w`, `camera_pos_w` | Clean XYZ hits in world coordinates, metres. Invalid entries are NaN |
+| `scan_pos_b`, `camera_pos_b` | Clean XYZ hits relative to the yaw-aligned torso or optical centre, x forward, y left, z up |
+
 ## Acknowledgements
 
 The G1 configuration and locomotion tasks are adapted from [Unitree RL Lab](https://github.com/unitreerobotics/unitree_rl_lab). The simulation uses [Isaac Lab](https://github.com/isaac-sim/IsaacLab) and PPO training uses [RSL-RL](https://github.com/leggedrobotics/rsl_rl). See [NOTICE](NOTICE) for source revisions and attribution.

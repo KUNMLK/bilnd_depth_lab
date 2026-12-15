@@ -9,8 +9,7 @@ import numpy as np
 
 from . import course
 from .deployment import DT, HOME, ISAAC_TO_SDK, SDK, default_config, policy_order
-
-GROUND = np.array([0, 0, 1, 0, 0, 0], dtype=np.uint8)
+from .raycaster import RayCaster
 
 
 def scene(root, terrain, level, seed):
@@ -44,18 +43,6 @@ def scene(root, terrain, level, seed):
     return model
 
 
-def camera_rays():
-    v, u = np.indices((38, 64))
-    rays = np.stack((np.ones_like(u), (31.5-u)/32, (18.5-v)/32), axis=-1).reshape(-1, 3)
-    rays /= np.linalg.norm(rays, axis=1, keepdims=True)
-    c, s = np.cos(np.deg2rad(48)), np.sin(np.deg2rad(48))
-    return rays @ np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]]), rays[:, 0]
-
-
-RAYS, FORWARD = camera_rays()
-GRID = np.stack(np.meshgrid(np.arange(-8, 9), np.arange(-5, 6)), axis=-1).reshape(-1, 2) * .1
-
-
 def history(buffer, sample):
     if not buffer:
         buffer.extend([sample] * buffer.maxlen)
@@ -65,9 +52,10 @@ def history(buffer, sample):
 
 
 class Simulation:
-    def __init__(self, model, order, config=None):
+    def __init__(self, model, order, config=None, *, noise=None, seed=42):
         self.m = model
         self.d = mj.MjData(model)
+        self.rays = RayCaster(model, self.d, noise, seed)
         joints = [model.joint(SDK[i]).id for i in order]
         self.q = model.jnt_qposadr[joints]
         self.v = model.jnt_dofadr[joints]
@@ -88,27 +76,10 @@ class Simulation:
         mj.mj_forward(model, self.d)
 
     def depth(self):
-        torso = self.d.body("torso_link")
-        rotation = torso.xmat.reshape(3, 3)
-        origin = torso.xpos + rotation @ [.0576, 0, .4299]
-        directions = (RAYS @ rotation.T).ravel()
-        distances = np.empty(len(RAYS))
-        ids = np.empty(len(RAYS), dtype=np.int32)
-        mj.mj_multiRay(self.m, self.d, origin, directions, GROUND, True, -1,
-                       ids, distances, None, len(RAYS), 6.)
-        return np.where(ids < 0, 3., distances * FORWARD).clip(0, 3)
+        return self.rays.camera().depth.ravel()
 
     def heights(self):
-        torso = self.d.body("torso_link")
-        w, x, y, z = torso.xquat
-        yaw = np.arctan2(2*(w*z+x*y), 1-2*(y*y+z*z))
-        c, s = np.cos(yaw), np.sin(yaw)
-        points = GRID @ np.array([[c, s], [-s, c]]) + torso.xpos[:2]
-        start = torso.xpos[2] + 20
-        down, hit = np.array([0., 0., -1.]), np.empty(1, np.int32)
-        distances = np.array([mj.mj_ray(self.m, self.d, np.array([px, py, start]), down,
-                                         GROUND, True, -1, hit) for px, py in points])
-        return (self.d.qpos[2] - start + distances - .78).clip(-1, 1)
+        return self.rays.scan().profile.ravel()
 
     def observe(self, role, cmd):
         d = self.d

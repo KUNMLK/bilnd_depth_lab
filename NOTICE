@@ -7,3 +7,10 @@ v2.2.1 for runtime APIs. Architecture reference at c208a4dd2fc78f3f3bea5d260ae5f
 source/isaaclab_tasks/isaaclab_tasks/core/velocity/config/g1/agents/rsl_rl_ppo_cfg.py.
 No Unitree robot asset, simulator, RSL-RL distribution or trained model is bundled.
 URDF model checked against unitreerobotics/unitree_ros commit 42af0795621533717003885bdcbe1c88266a1ce4.
+
+MuJoCo sensor features reference Albusgive/mujoco_ray_caster (Apache-2.0),
+https://github.com/Albusgive/mujoco_ray_caster/tree/c190b951b559b9f46157d559e5347c06aad20256
+The Python implementation in raycaster.py adapts the RayNoise1 uniform jitter
+and dropout algorithm and the sensor output conventions to this project's
+G1 camera axes, training observations and MuJoCo Python API. No plugin binary
+or C++ source is bundled.

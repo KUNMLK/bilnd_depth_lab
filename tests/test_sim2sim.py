@@ -65,3 +65,45 @@ class Transfer(unittest.TestCase):
         heights = obs[99:].reshape(11, 17)
         self.assertGreater(heights[5, 0], heights[5, -1])
         self.assertLess(robot.depth().min(), 3.)
+
+    def test_raycast_outputs(self):
+        import tempfile
+        s = self.sim
+        robot = s.Simulation(self.flat, s.ISAAC_TO_SDK)
+        _, obs = robot.observe("student", [.5, 0, 0])
+        image = robot.rays.image
+        scan = robot.rays.scan()
+        self.assertEqual(scan.pos_w.shape, (11, 17, 3))
+        self.assertEqual(image.pos_w.shape, (38, 64, 3))
+        np.testing.assert_allclose(scan.pos_w[..., 2], 0, atol=1e-10)
+        np.testing.assert_allclose(image.pos_w[image.valid, 2], 0, atol=1e-10)
+        np.testing.assert_allclose(image.pos_b[image.valid, 0], image.clean[image.valid])
+        self.assertTrue(np.isnan(image.pos_w[~image.valid]).all())
+        np.testing.assert_array_equal(image.clean, image.depth)
+        scene = mj.MjvScene(self.flat, maxgeom=300)
+        robot.rays.draw(scene, True, True)
+        self.assertGreater(scene.ngeom, 187)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sensor.npz"
+            robot.rays.save(path)
+            with np.load(path) as data:
+                np.testing.assert_allclose(data["camera_depth"].ravel()/3, obs[-2432:])
+                np.testing.assert_array_equal(data["scan_profile"], scan.profile)
+        _, after = robot.observe("student", [.5, 0, 0])
+        np.testing.assert_array_equal(after, obs)
+
+    def test_noisy_depth(self):
+        from bilnd_depth_lab.raycaster import DepthNoise
+        s = self.sim
+        noise = DepthNoise(gaussian=.01, uniform=.02, dropout=.2)
+        a, b = [s.Simulation(self.track, s.ISAAC_TO_SDK, noise=noise, seed=7) for _ in range(2)]
+        for _ in range(2):
+            _, obs = a.observe("student", [.5, 0, 0])
+            frame = a.rays.image
+            np.testing.assert_array_equal(frame.depth, b.rays.camera().depth)
+            self.assertTrue(frame.lost.any())
+            self.assertTrue((frame.depth[frame.lost] == 0).all())
+            self.assertTrue((frame.depth[~frame.valid] == 3).all())
+            np.testing.assert_allclose(obs[-2432:], frame.depth.ravel()/3)
+        with self.assertRaises(ValueError):
+            DepthNoise(dropout=1.1)
