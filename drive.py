@@ -96,6 +96,7 @@ class Recording:
         self.encoder = self.renderer = None
         self.steps = 0
         self.stop = False
+        self.enabled = os.getenv("DRIVE_VIDEO", "1") != "0"
 
     def request_stop(self, *_):
         self.stop = True
@@ -105,6 +106,16 @@ class Recording:
         return self
 
     def capture(self, data, camera, terminal=False):
+        if not self.enabled:
+            return
+        try:
+            self._write(data, camera, terminal)
+        except Exception as error:
+            self.enabled = False
+            print(f"Recording disabled: {error}. Keyboard control continues.", flush=True)
+            self._finish()
+
+    def _write(self, data, camera, terminal):
         self.steps += 1
         if self.steps % 2 == 0 and not terminal:
             return
@@ -124,7 +135,7 @@ class Recording:
         if terminal:
             self.steps = 0
 
-    def __exit__(self, *exc):
+    def _finish(self):
         try:
             if self.encoder is not None:
                 with self.encoder:
@@ -132,15 +143,36 @@ class Recording:
                 if self.encoder.returncode or not self.path.stat().st_size:
                     raise RuntimeError(f"Video encoding failed: {self.path}")
                 print("Video saved:", self.path, flush=True)
-            else:
-                print("No simulation steps recorded.")
+        except Exception as error:
+            print(f"Video finalization failed: {error}", flush=True)
+        finally:
+            self.encoder = None
+            if self.renderer is not None:
+                try:
+                    self.renderer.close()
+                except Exception as error:
+                    print(f"Renderer cleanup failed: {error}", flush=True)
+                self.renderer = None
+
+    def __exit__(self, *exc):
+        try:
+            self._finish()
         finally:
             signal.signal(signal.SIGINT, self.old_handler)
-            if self.renderer is not None:
-                self.renderer.close()
+
+
+def configure_viewer():
+    # This entry point always opens a desktop viewer. Ignore inherited headless
+    # settings before MuJoCo selects its context class at import time.
+    if sys.platform.startswith("linux"):
+        os.environ["MUJOCO_GL"] = os.getenv("DRIVE_GL", "glfw")
+        if os.environ["MUJOCO_GL"] == "glfw":
+            os.environ.pop("PYOPENGL_PLATFORM", None)
+        print("Drive GL:", os.environ["MUJOCO_GL"], flush=True)
 
 
 def main():
+    configure_viewer()
     import mujoco as mj
     import mujoco.viewer
     import numpy as np
