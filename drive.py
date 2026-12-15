@@ -53,23 +53,26 @@ class Drive:
                 continue
             elif k == "P":
                 self.paused = not self.paused
-            elif k in (" ", "X"):
+            elif k == " ":
                 self.speed = self.side = self.turn = 0
+            elif k == "Z":
+                self.speed = 0
+            elif k == "X":
+                self.side = 0
+            elif k == "C":
+                self.turn = 0
             elif k in "WSADQE":
                 self.paused = False
                 if k in "WS":
-                    self.speed = max(-10, min(10, self.speed + (1 if k == "W" else -1)))
+                    self.speed = max(-5, min(10, self.speed + (1 if k == "W" else -1)))
                 elif k in "AD":
-                    self.side = 15 if k == "A" else -15
+                    self.side = max(-3, min(3, self.side + (1 if k == "A" else -1)))
                 else:
-                    self.turn = 15 if k == "Q" else -15
+                    self.turn = max(-3, min(3, self.turn + (1 if k == "Q" else -1)))
 
     def command(self):
-        return (self.speed / 10, .2 * sign(self.side), .3 * sign(self.turn))
-
-    def advance(self):
-        self.side -= sign(self.side)
-        self.turn -= sign(self.turn)
+        # Integer tenths avoid residual commands after opposite key presses.
+        return self.speed / 10, self.side / 10, self.turn / 10
 
     def noise_label(self):
         effect = "Student input" if ROLE == "student" else "preview only"
@@ -80,11 +83,11 @@ class Drive:
         vx, vy, yaw = self.command()
         return (f"{state}   Auto reset: {'ON' if self.auto else 'OFF'}\n"
                 f"Target vx {vx:+.1f}   vy {vy:+.1f} m/s   yaw {yaw:+.1f} rad/s\n"
-                "W/S speed   A/D side   Q/E turn   Space/X stop\n"
-                "P pause   R reset   T auto reset")
+                "W/S forward   A/D side   Q/E yaw rate   Space stop\n"
+                "Z/X/C zero axes   P pause   R reset   T auto reset")
 
 
-def telemetry(d):
+def motion(d):
     """World velocity projected onto the pelvis heading, plus ZYX angles."""
     r = d.body("pelvis").xmat.reshape(3, 3)
     yaw = math.atan2(r[1, 0], r[0, 0])
@@ -92,9 +95,18 @@ def telemetry(d):
     roll = math.atan2(r[2, 1], r[2, 2])
     c, s = math.cos(yaw), math.sin(yaw)
     x, y = d.qvel[:2]
-    return (f"Measured  vx {c*x+s*y:+.2f}   vy {c*y-s*x:+.2f} m/s   z {d.qpos[2]:.2f} m\n"
-            f"Roll {math.degrees(roll):+.1f}   Pitch {math.degrees(pitch):+.1f}   "
-            f"Yaw {math.degrees(yaw):+.1f} deg")
+    # Free-joint angular velocity is body-local. Convert it to ZYX yaw rate.
+    cos_pitch = math.cos(pitch)
+    wy, wz = d.qvel[4:6]
+    rate = ((math.sin(roll)*wy + math.cos(roll)*wz) / cos_pitch
+            if abs(cos_pitch) > 1e-6 else math.nan)
+    return (c*x+s*y, c*y-s*x, rate, math.degrees(roll), math.degrees(pitch), math.degrees(yaw))
+
+
+def telemetry(d):
+    vx, vy, rate, roll, pitch, yaw = motion(d)
+    return (f"Actual vx {vx:+.2f}  vy {vy:+.2f} m/s  yaw {rate:+.2f} rad/s\n"
+            f"Roll {roll:+.1f}  Pitch {pitch:+.1f}  Yaw {yaw:+.1f} deg  z {d.qpos[2]:.2f} m")
 
 
 def depth_tile(sample, noisy):
@@ -164,44 +176,112 @@ class Perception:
 
 
 class Dashboard:
-    """Update a compact terminal panel in place. Keep plain logs on dumb terminals."""
+    """Render aligned rows in place, with a compact layout for split terminals."""
     def __init__(self):
         self.ansi = sys.stdout.isatty() and os.getenv("TERM") != "dumb"
         self.rows = 0
         self.last = 0.
         self.state = None
 
+    def layout(self, drive, data, video, width, height):
+        width = min(80, max(1, width - 1))
+        wide = width >= 66
+        mode = drive.end or ("PAUSED" if drive.paused else "RUN")
+        rec = "REC" if video.encoder else ("READY" if video.enabled else "OFF")
+        rows = []
+
+        def add(line, color="37"):
+            rows.append((line[:width], color))
+
+        def rule():
+            add("-" * width, "90")
+
+        def columns(*cells):
+            n = width // len(cells)
+            add("".join(s.ljust(n) for s in cells).rstrip())
+
+        def on(key):
+            return "ON" if key in drive.views else "off"
+
+        add(f"G1  /  {ROLE.upper()}  /  {TERRAIN.upper()} L{LEVEL}    {mode}", "1;96")
+        auto = "ON" if drive.auto else "off"
+        add(f"Time {data.time:5.1f}s   Video {rec:<5}   Auto {auto}")
+        rule()
+        detailed = "M" in drive.views
+        labels = ("Forward  m/s", "Lateral  m/s", "Yaw    rad/s") if wide else ("Vx m/s", "Vy m/s", "Yaw rad/s")
+        actual = motion(data) if detailed else None
+        n = 17 if wide else (10 if width >= 37 else 4)
+        w = max(7, min(14, (width - n - 3) // 3))
+        labels = labels if n > 4 else ("Vx", "Vy", "Yaw")
+        title = f"{'Axis':<{n}} {'Target':>{w}}"
+        if detailed:
+            error = "Abs error" if wide else "Abs err"
+            title += f" {'Actual':>{w}} {error:>{w}}"
+        add(title, "1;97")
+        for i, (name, target) in enumerate(zip(labels, drive.command())):
+            row = f"{name:<{n}} {target:>+{w}.3f}"
+            if detailed:
+                measured = actual[i]
+                row += f" {measured:>+{w}.3f} {abs(target-measured):>{w}.3f}"
+            add(row, "92")
+        rule()
+        if height <= 11:
+            add("Space stop   R reset   Ctrl+C exit", "93")
+            return rows[:max(1, height-1)]
+        if detailed and height >= 20:
+            roll, pitch, yaw = actual[3:]
+            if wide:
+                columns(f"Roll {roll:+.1f} deg", f"Pitch {pitch:+.1f} deg",
+                        f"Yaw {yaw:+.1f} deg", f"Z {data.qpos[2]:.2f} m")
+            else:
+                add(f"RPY deg  {roll:+.1f}  {pitch:+.1f}  {yaw:+.1f}")
+                add(f"Height   {data.qpos[2]:.2f} m")
+            rule()
+        if height >= 16:
+            if wide:
+                columns("V Grid " + on("V"), "B Depth " + on("B"), "N Rays " + on("N"), "M HUD " + on("M"))
+            else:
+                columns("V Grid " + on("V"), "B Depth " + on("B"))
+                columns("N Rays " + on("N"), "M HUD " + on("M"))
+            effect = drive.noise_label() if wide else ("Student" if ROLE == "student" else "preview only")
+            add(f"G Noise {on('G')}   {effect}", "93")
+            rule()
+        if wide:
+            columns("W/S  Forward +/-", "A/D  Lateral +/-", "Q/E  Yaw rate +/-")
+            columns("Z    Zero forward", "X    Zero lateral", "C    Zero yaw rate")
+        else:
+            add("W/S Vx      A/D Vy      Q/E yaw")
+            add("Z zero Vx   X zero Vy   C zero yaw")
+        if wide:
+            columns("P    Pause / resume", "R    Reset", "T    Auto reset")
+            rule()
+            add("Space  Stop all".ljust(width // 3) + "Ctrl+C  Exit", "1;96")
+        else:
+            add("P Pause   R Reset   T Auto reset")
+            add("Space Stop all     Ctrl+C Exit", "1;96")
+        if len(rows) >= height:
+            rows = rows[:8]
+            add("W/S Vx      A/D Vy      Q/E yaw")
+            add("Z zero Vx   X zero Vy   C zero yaw")
+            add("Space Stop all     Ctrl+C Exit", "1;96")
+        return rows[:max(1, height-1)]
+
     def show(self, drive, data, video):
         import shutil
         now = time.monotonic()
-        state = (drive.panel(), frozenset(drive.views), video.enabled, bool(video.encoder))
-        if self.state == state and (not self.ansi or now - self.last < (.2 if self.rows else 2.)):
+        size = shutil.get_terminal_size()
+        state = (drive.panel(), frozenset(drive.views), video.enabled, bool(video.encoder), size)
+        if self.state == state and (not self.ansi or now - self.last < .2):
             return
         self.state, self.last = state, now
-        width, height = shutil.get_terminal_size()
-        mode = drive.end or ("PAUSED" if drive.paused else "RUN")
-        rec = "REC" if video.encoder else ("READY" if video.enabled else "OFF")
-        def toggle(k):
-            return "ON" if k in drive.views else "off"
-
-        lines = [
-            f"G1  /  {ROLE.upper()}  /  {TERRAIN.upper()} L{LEVEL}     {mode}    {data.time:6.1f}s    VIDEO {rec}",
-            drive.panel().splitlines()[1],
-            *(telemetry(data).splitlines() if "M" in drive.views else []),
-            f"[V] Grid {toggle('V')}    [B] Depth {toggle('B')}    [N] Rays {toggle('N')}    [M] HUD {toggle('M')}",
-            f"[G] Noise {toggle('G')}   " + drive.noise_label(),
-            "W/S speed   A/D strafe   Q/E yaw   Space/X stop",
-            f"P pause   R reset   T auto reset {'ON' if drive.auto else 'off'}   Ctrl+C exit",
-        ]
-        if not self.ansi or height <= len(lines):
-            print(" | ".join(lines), flush=True)
-            self.rows = 0
+        rows = self.layout(drive, data, video, *size)
+        if not self.ansi:
+            print("\n".join(text for text, _ in rows), flush=True)
             return
         prefix = f"\033[{self.rows}A" if self.rows else ""
-        colors = ["1;96", "1;97"] + (["92", "92"] if "M" in drive.views else []) + ["96", "93", "37", "37"]
-        rows = [f"\033[2K\033[{color}m{line[:max(1, width-1)]}\033[0m" for line, color in zip(lines, colors)]
+        output = [f"\r\033[2K\033[{color}m{text}\033[0m" for text, color in rows]
         extra = max(0, self.rows - len(rows))
-        sys.stdout.write(prefix + "\n".join(rows) + "\n" + "\033[2K\n"*extra +
+        sys.stdout.write(prefix + "\n".join(output) + "\n" + "\033[2K\n"*extra +
                          (f"\033[{extra}A" if extra else ""))
         sys.stdout.flush()
         self.rows = len(rows)
@@ -246,10 +326,6 @@ def terminal_controls(drive):
         # Drop pending movement keys and restore normal input before the save prompt.
         termios.tcsetattr(fd, termios.TCSAFLUSH, original)
         termios.tcflush(fd, termios.TCIFLUSH)
-
-
-def sign(x):
-    return (x > 0) - (x < 0)
 
 
 def restore(mj, sim, initial):
@@ -431,7 +507,6 @@ def main():
                 sensors.sample(drive, True)
                 action = actor(*(torch.as_tensor(x, dtype=torch.float32)[None] for x in obs))[0].numpy()
                 sim.step(action)
-                drive.advance()
                 x, y, z = d.qpos[:3]
                 if d.body("pelvis").xmat[8] < math.cos(.8) or z < .2:
                     drive.end = "Fall"
