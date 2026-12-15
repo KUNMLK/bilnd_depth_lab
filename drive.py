@@ -77,6 +77,46 @@ class Drive:
                 "P pause   R reset   T auto reset")
 
 
+@contextmanager
+def terminal_controls(drive):
+    """Read single keys from the foreground SSH terminal, retaining Ctrl+C."""
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    escape = 0
+
+    def read_keys():
+        nonlocal escape
+        if not select.select([fd], [], [], 0)[0]:
+            return
+        data = os.read(fd, 256)
+        if not data:
+            raise EOFError("Control terminal disconnected")
+        for code in data:
+            # Ignore ANSI cursor/function keys including split ESC [ A/D sequences.
+            if code == 27:
+                escape = 1
+            elif escape == 1:
+                escape = 2 if code in (91, 79) else 0
+            elif escape == 2:
+                if 64 <= code <= 126:
+                    escape = 0
+            else:
+                drive.key(code)
+
+    try:
+        tty.setcbreak(fd)
+        print("Controls ready. Focus this terminal and press keys without Enter. "
+              "Ctrl+C to exit.", flush=True)
+        yield read_keys
+    finally:
+        # Drop pending movement keys and restore normal input before the save prompt.
+        termios.tcsetattr(fd, termios.TCSAFLUSH, original)
+
+
 def sign(x):
     return (x > 0) - (x < 0)
 
@@ -135,7 +175,7 @@ class Recording:
                 "-r", "25", "-i", "pipe:0", "-an", "-c:v", "libx264",
                 "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
                 str(self.pending)], stdin=subprocess.PIPE, start_new_session=True)
-            print("正在临时录像，退出时可选择是否保存。", flush=True)
+            print("Recording temporarily. You can choose whether to save on exit.", flush=True)
         self.renderer.update_scene(data, camera=camera)
         self.encoder.stdin.write(self.renderer.render().tobytes())
         if terminal:
@@ -173,14 +213,14 @@ class Recording:
             if not self.ready:
                 return
             try:
-                answer = input("\n是否保存本次仿真视频？输入 y/Y 保存，直接回车丢弃 [y/N]：")
+                answer = input("\nSave this simulation video? Type y or Y to save, or press Enter to discard [y/N]: ")
             except (EOFError, KeyboardInterrupt, OSError):
                 answer = ""
             if answer.strip() in ("y", "Y"):
                 self.pending.replace(self.path)
-                print("视频已保存：", self.path, flush=True)
+                print("Video saved:", self.path, flush=True)
             else:
-                print("本次视频未保存。", flush=True)
+                print("Video discarded.", flush=True)
         finally:
             if self.tempdir is not None:
                 self.tempdir.cleanup()
@@ -205,6 +245,8 @@ def configure_viewer():
 
 
 def main():
+    if os.name != "posix" or not sys.stdin.isatty():
+        raise SystemExit("Run python drive.py in an interactive Linux or macOS terminal (SSH: use ssh -t).")
     configure_viewer()
     import mujoco as mj
     import mujoco.viewer
@@ -225,13 +267,14 @@ def main():
     drive = Drive()
     print(path, drive.panel(), sep="\n", flush=True)
     with Recording(mj, model).session() as video, torch.inference_mode(), mujoco.viewer.launch_passive(
-        model, d, key_callback=drive.key, show_left_ui=False, show_right_ui=False
-    ) as viewer, video:
+        model, d, show_left_ui=False, show_right_ui=False
+    ) as viewer, video, terminal_controls(drive) as read_keys:
         with viewer.lock():
             viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 3.6, -30, -20
         previous = None
         while not video.stop and viewer.is_running():
             start = time.monotonic()
+            read_keys()
             reset = drive.poll()
             if reset or (drive.end and drive.auto):
                 with viewer.lock():
@@ -260,7 +303,7 @@ def main():
             if panel != previous:
                 if hasattr(viewer, "set_texts"):
                     viewer.set_texts((mj.mjtFont.mjFONT_NORMAL, None, panel, ""))
-                print(panel.splitlines()[:2], flush=True)
+                print(" | ".join(panel.splitlines()[:2]), flush=True)
                 previous = panel
             viewer.sync()
             time.sleep(max(0., DT - (time.monotonic() - start)))
