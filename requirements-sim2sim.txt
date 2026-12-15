@@ -1,0 +1,9 @@
+mujoco==3.5.0
+rsl-rl-lib==2.3.3
+gymnasium
+trimesh
+tensorboard
+imageio
+imageio-ffmpeg
+pillow
+matplotlib

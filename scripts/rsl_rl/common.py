@@ -137,6 +137,8 @@ def run(mode, args, app):
             log = Path("logs/rsl_rl") / ("g1_" + role.lower()) / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
             log.mkdir(parents=True)
             (log / "args.json").write_text(json.dumps(vars(args), indent=2, default=str))
+            names = list(env.unwrapped.scene["robot"].joint_names)
+            (log / "joint_names.json").write_text(json.dumps(names, indent=2))
             from isaaclab.utils.io import dump_yaml
             dump_yaml(str(log / "env.yaml"), cfg)
             if role == "Student":

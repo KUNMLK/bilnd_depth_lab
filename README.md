@@ -156,6 +156,67 @@ Choose a difficulty from 0 to 8. A fixed level and seed reproduce the same terra
 
 Recording stops at the finish line, on episode termination, on leaving the course, on dropping below the track height threshold or at the step limit. The terminal reports the reason and the last recorded position. Reaching the finish measures base displacement only. The script does not count individual foot contacts or splice retries together.
 
+## Isaac Lab to MuJoCo
+
+Replay the original PyTorch checkpoints with the G1 model from
+[unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco/tree/main/unitree_robots/g1).
+The Python runner uses the [Unitree RL Lab G1 joint map](https://github.com/unitreerobotics/unitree_rl_lab/blob/main/deploy/robots/g1_29dof/config/policy/velocity/v0/params/deploy.yaml)
+and this project's neutral pose, gains, torque limits and action scale.
+It runs the policy and simulation in one process. Isaac Sim, the C++ simulator,
+DDS, a gamepad and ONNX export are unnecessary.
+
+From the project root with Python 3.11 and PyTorch installed, run:
+
+```bash
+git clone https://github.com/unitreerobotics/unitree_mujoco.git ../unitree_mujoco
+export UNITREE_MUJOCO_DIR="$(cd ../unitree_mujoco && pwd)"
+python -m pip install -r requirements-sim2sim.txt
+bash bilnd_depth_lab.sh install
+```
+
+If you already have the simulator, set `UNITREE_MUJOCO_DIR` to its repository root.
+Start on flat ground in the desktop viewer. Pass a trusted local checkpoint.
+
+```bash
+bash bilnd_depth_lab.sh sim2sim --role blind --checkpoint "$BLIND" --vx 0.5
+bash bilnd_depth_lab.sh sim2sim --role teacher --checkpoint "$TEACHER" --vx 0.5
+bash bilnd_depth_lab.sh sim2sim --role student --checkpoint "$STUDENT" --vx 0.5
+```
+
+To record all three runs on the same 17 m course on a Linux GPU server:
+
+```bash
+for role in blind teacher student; do
+    bash bilnd_depth_lab.sh sim2sim --role "$role" --terrain course \
+        --level 5 --seed 42 --vx 0.5 --headless --video
+done
+```
+
+Without `--checkpoint`, the runner uses the same final checkpoint lookup as
+`compare_course.py`. Check the path printed at startup, especially if you have
+multiple training runs. Use `--output` to change the default `logs/sim2sim/`
+directory. Course recordings append a row to `course_results.csv`. Only Student
+videos show the most recent depth input. Headless video defaults to EGL.
+Omit `--video` for headless evaluation without a renderer.
+
+The policy runs at 50 Hz with ten 2 ms torque updates per action. Commands
+are `--vx`, `--vy` in m/s and `--yaw` in rad/s. Use `--steps` to limit policy
+updates. The viewer follows the pelvis. Each invocation ends after one attempt.
+Contact dynamics and termination checks can differ from Isaac Lab.
+
+- Blind uses five samples per observation term (480 values).
+- Teacher uses 286 values including a yaw-aligned 17 × 11 terrain scan.
+- Student uses the Blind observation and three 64 × 38 depth images. Rays hit
+  terrain only. Optical-axis distances are clipped at 3 m and divided by 3.
+
+Keep `joint_names.json` beside new PPO checkpoints. Older PPO runs default
+to the official G1 joint map. If your Isaac import uses another order, supply
+a JSON array of all 29 joint names in policy order beside the checkpoint.
+Student checkpoints carry their own joint names.
+
+Run the integration checks with `python -m unittest discover -s tests -p test_sim2sim.py`
+after setting `UNITREE_MUJOCO_DIR`.
+
 ## Acknowledgements
 
 The G1 configuration and locomotion tasks are adapted from [Unitree RL Lab](https://github.com/unitreerobotics/unitree_rl_lab). The simulation uses [Isaac Lab](https://github.com/isaac-sim/IsaacLab) and PPO training uses [RSL-RL](https://github.com/leggedrobotics/rsl_rl). See [NOTICE](NOTICE) for source revisions and attribution.
