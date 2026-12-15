@@ -1,7 +1,9 @@
 """Place beside bilnd_depth_lab.sh and run python drive.py. Interactive simulation only."""
+from contextlib import contextmanager
 from datetime import datetime
 import copy
 import signal
+import tempfile
 import subprocess
 import math
 import os
@@ -88,11 +90,13 @@ def restore(mj, sim, initial):
 
 
 class Recording:
-    """Stream one session to disk. Paused ticks never enter the encoder."""
+    """Keep video temporary until the operator confirms at session exit."""
     def __init__(self, mj, model):
         self.mj, self.model = mj, model
         name = f"{ROLE}_{TERRAIN}_L{LEVEL}_{datetime.now():%Y%m%d_%H%M%S_%f}.mp4"
         self.path = ROOT / "logs" / "drive" / name
+        self.tempdir = None
+        self.ready = False
         self.encoder = self.renderer = None
         self.steps = 0
         self.stop = False
@@ -123,13 +127,15 @@ class Recording:
             from imageio_ffmpeg import get_ffmpeg_exe
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.renderer = self.mj.Renderer(self.model, height=720, width=1280)
+            self.tempdir = tempfile.TemporaryDirectory(prefix=".recording-", dir=self.path.parent)
+            self.pending = Path(self.tempdir.name) / "session.mp4"
             self.encoder = subprocess.Popen([
                 get_ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-n",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1280x720",
                 "-r", "25", "-i", "pipe:0", "-an", "-c:v", "libx264",
                 "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-                str(self.path)], stdin=subprocess.PIPE, start_new_session=True)
-            print("Recording:", self.path, flush=True)
+                str(self.pending)], stdin=subprocess.PIPE, start_new_session=True)
+            print("正在临时录像，退出时可选择是否保存。", flush=True)
         self.renderer.update_scene(data, camera=camera)
         self.encoder.stdin.write(self.renderer.render().tobytes())
         if terminal:
@@ -140,9 +146,9 @@ class Recording:
             if self.encoder is not None:
                 with self.encoder:
                     self.encoder.stdin.close()
-                if self.encoder.returncode or not self.path.stat().st_size:
+                if self.encoder.returncode or not self.pending.stat().st_size:
                     raise RuntimeError(f"Video encoding failed: {self.path}")
-                print("Video saved:", self.path, flush=True)
+                self.ready = True
         except Exception as error:
             print(f"Video finalization failed: {error}", flush=True)
         finally:
@@ -153,6 +159,33 @@ class Recording:
                 except Exception as error:
                     print(f"Renderer cleanup failed: {error}", flush=True)
                 self.renderer = None
+
+    @contextmanager
+    def session(self):
+        # Prompt only after both the recorder and the interactive viewer have closed.
+        try:
+            yield self
+        finally:
+            self.confirm_save()
+
+    def confirm_save(self):
+        try:
+            if not self.ready:
+                return
+            try:
+                answer = input("\n是否保存本次仿真视频？输入 y/Y 保存，直接回车丢弃 [y/N]：")
+            except (EOFError, KeyboardInterrupt, OSError):
+                answer = ""
+            if answer.strip() in ("y", "Y"):
+                self.pending.replace(self.path)
+                print("视频已保存：", self.path, flush=True)
+            else:
+                print("本次视频未保存。", flush=True)
+        finally:
+            if self.tempdir is not None:
+                self.tempdir.cleanup()
+                self.tempdir = None
+            self.ready = False
 
     def __exit__(self, *exc):
         try:
@@ -191,9 +224,9 @@ def main():
     mj.mj_copyData(initial, model, d)
     drive = Drive()
     print(path, drive.panel(), sep="\n", flush=True)
-    with torch.inference_mode(), mujoco.viewer.launch_passive(
+    with Recording(mj, model).session() as video, torch.inference_mode(), mujoco.viewer.launch_passive(
         model, d, key_callback=drive.key, show_left_ui=False, show_right_ui=False
-    ) as viewer, Recording(mj, model) as video:
+    ) as viewer, video:
         with viewer.lock():
             viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 3.6, -30, -20
         previous = None
