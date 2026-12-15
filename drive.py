@@ -1,6 +1,7 @@
 """Place beside bilnd_depth_lab.sh and run python drive.py. Interactive simulation only."""
 from contextlib import contextmanager
 from datetime import datetime
+import argparse
 import copy
 import signal
 import tempfile
@@ -14,9 +15,64 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "source/bilnd_depth_lab"))
-ROLE, TERRAIN, LEVEL, SEED = "blind", "course", 5, 42
-CHECKPOINT = ROOT.parent / "g1_rl_lab/logs/rsl_rl/g1_blind/2026-12-14_17-11-25-222146/model_4999.pt"
+TERRAIN, LEVEL, SEED = "course", 5, 42
 MUJOCO_DIR = Path(os.getenv("UNITREE_MUJOCO_DIR", ROOT.parent / "unitree_mujoco")).expanduser()
+
+
+ROLES = ("blind", "teacher", "student")
+ROLE = ROLES[0]  # Overridden at startup before loading the model.
+
+
+def parse_options():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role", type=str.lower, choices=ROLES,
+                        help="Policy to run. Omit to select in the terminal.")
+    parser.add_argument("--checkpoint", type=Path, help="Explicit trusted .pt or .onnx file")
+    return parser.parse_args()
+
+
+def select_role():
+    print("\nG1  /  Select a policy\n"
+          "  1    Blind      Proprioception only\n"
+          "  2    Teacher    Proprioception + terrain heights\n"
+          "  3    Student    Proprioception + depth images\n")
+    while True:
+        choice = input("Policy [1/2/3, Enter = Blind, q = quit]: ").strip().lower() or "1"
+        if choice == "q":
+            raise SystemExit(0)
+        if choice in ROLES:
+            return choice
+        if choice in ("1", "2", "3"):
+            return ROLES[int(choice) - 1]
+        print("Choose 1, 2, 3, blind, teacher or student.")
+
+
+def select_checkpoint(role, explicit):
+    if explicit is not None:
+        path = explicit.expanduser()
+        if not path.is_file():
+            raise SystemExit(f"Checkpoint not found: {path}")
+        return path.resolve()
+
+    filename = "student_3000.pt" if role == "student" else "model_4999.pt"
+    for project in (ROOT, ROOT.parent / "g1_rl_lab"):
+        runs = project / "logs/rsl_rl" / f"g1_{role}"
+        matches = [p for p in runs.glob(f"*/{filename}") if p.is_file()]
+        if matches:
+            return max(matches, key=lambda p: p.stat().st_mtime_ns).resolve()
+        fallback = project / "checkpoints" / role / f"{role}_final.pt"
+        if fallback.is_file():
+            return fallback.resolve()
+
+    print(f"No final {role} checkpoint found in this project or ../g1_rl_lab.")
+    while True:
+        raw = input("Enter a trusted checkpoint path (Enter to exit): ").strip()
+        if not raw:
+            raise SystemExit(1)
+        path = Path(raw.strip("\"'")).expanduser()
+        if path.is_file():
+            return path.resolve()
+        print(f"File not found: {path}")
 
 
 class Drive:
@@ -461,8 +517,16 @@ def configure_viewer():
 
 
 def main():
+    global ROLE
+    args = parse_options()
     if os.name != "posix" or not sys.stdin.isatty():
         raise SystemExit("Run python drive.py in an interactive Linux or macOS terminal (SSH: use ssh -t).")
+    try:
+        ROLE = args.role or select_role()
+        path = select_checkpoint(ROLE, args.checkpoint)
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit(0)
+    print(f"Policy: {ROLE.upper()}\nCheckpoint: {path}", flush=True)
     configure_viewer()
     import mujoco as mj
     import mujoco.viewer
@@ -472,7 +536,6 @@ def main():
     from bilnd_depth_lab.deployment import load_policy
     from bilnd_depth_lab.sim2sim import DT, Simulation, scene
 
-    path = CHECKPOINT.expanduser().resolve(strict=True)
     torch.set_num_threads(1)
     actor, cfg = load_policy(ROLE, path)
     model = scene(MUJOCO_DIR, TERRAIN, LEVEL, SEED)
@@ -483,7 +546,6 @@ def main():
     drive = Drive()
     sensors = Perception(sim)
     dashboard = Dashboard()
-    print(path, flush=True)
     with Recording(mj, model).session() as video, torch.inference_mode(), mujoco.viewer.launch_passive(
         model, d, show_left_ui=False, show_right_ui=False
     ) as viewer, video, terminal_controls(drive) as read_keys:
