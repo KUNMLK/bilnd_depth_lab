@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bilnd_depth_lab"
+version = "1.2.0"
+requires-python = ">=3.11"
+dependencies = ["rsl-rl-lib==2.3.3", "tensorboard", "trimesh"]
+
+[tool.setuptools.packages.find]
+include = ["bilnd_depth_lab*"]

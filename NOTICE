@@ -1,0 +1,9 @@
+G1 RL Lab — simulation research adaptation
+Unitree RL Lab, https://github.com/unitreerobotics/unitree_rl_lab
+Revision 4960b84732b0c2ec593dccbfe963fda1bcd7b1e3. See LICENSE and retained source headers.
+Files marked as adapted derive from the G1 29dof robot, velocity environment, MDP and PPO presets.
+Isaac Lab, https://github.com/isaac-sim/IsaacLab (see LICENSE-IsaacLab)
+v2.2.1 for runtime APIs. Architecture reference at c208a4dd2fc78f3f3bea5d260ae5f00f9b9788c6,
+source/isaaclab_tasks/isaaclab_tasks/core/velocity/config/g1/agents/rsl_rl_ppo_cfg.py.
+No Unitree robot asset, simulator, RSL-RL distribution or trained model is bundled.
+URDF model checked against unitreerobotics/unitree_ros commit 42af0795621533717003885bdcbe1c88266a1ce4.
