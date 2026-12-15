@@ -1,5 +1,4 @@
 """CPU MuJoCo evaluation for the three G1 policies. No Isaac Sim or DDS."""
-import json
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,39 +6,11 @@ from xml.etree import ElementTree as ET
 
 import mujoco as mj
 import numpy as np
-import torch
 
 from . import course
-from .models import DepthStudent, load_actor
+from .deployment import DT, HOME, ISAAC_TO_SDK, SDK, default_config, policy_order
 
-# Unitree RL Lab deploy/robots/g1_29dof/config/policy/velocity/v0/params/deploy.yaml
-ISAAC_TO_SDK = [0, 6, 12, 1, 7, 13, 2, 8, 14, 3, 9, 15, 22, 4, 10, 16, 23, 5, 11,
-                17, 24, 18, 25, 19, 26, 20, 27, 21, 28]
-SIDES = ("left", "right")
-LEG = ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll")
-ARM = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch", "wrist_yaw")
-SDK = ([f"{s}_{j}_joint" for s in SIDES for j in LEG]
-       + ["waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint"]
-       + [f"{s}_{j}_joint" for s in SIDES for j in ARM])
-# Match this project's robot.py in SDK order, including the lower ankle torque limit.
-HOME = np.array([-.1, 0, 0, .3, -.2, 0] * 2 + [0]*3
-                + [.3, .25, 0, .97, .15, 0, 0] + [.3, -.25, 0, .97, -.15, 0, 0])
-KP = np.array([100, 100, 100, 150, 40, 40]*2 + [200] + [40]*16)
-KD = np.array([2, 2, 2, 4, 2, 2]*2 + [5]*3 + [1]*14)
-LIMIT = np.array([88, 139, 88, 139, 25, 25]*2 + [88, 25, 25] + [25]*5 + [5]*2 + [25]*5 + [5]*2)
 GROUND = np.array([0, 0, 1, 0, 0, 0], dtype=np.uint8)
-DT = .02
-
-
-def policy_order(path, names=None):
-    if names is None and not path.is_file():
-        print("Using Unitree G1 29-DoF default Isaac joint order")
-        return ISAAC_TO_SDK
-    if names is None:
-        names = json.loads(path.read_text())
-    if sorted(names) != sorted(SDK):
-        raise ValueError(f"Expected all 29 G1 joint names in {path}")
-    return [SDK.index(name) for name in names]
 
 
 def scene(root, terrain, level, seed):
@@ -94,7 +65,7 @@ def history(buffer, sample):
 
 
 class Simulation:
-    def __init__(self, model, order):
+    def __init__(self, model, order, config=None):
         self.m = model
         self.d = mj.MjData(model)
         joints = [model.joint(SDK[i]).id for i in order]
@@ -102,8 +73,14 @@ class Simulation:
         self.v = model.jnt_dofadr[joints]
         motors = model.actuator_trnid[:, 0].tolist()
         self.motor = np.array([motors.index(j) for j in joints])
-        self.home, self.kp, self.kd = HOME[order], KP[order], KD[order]
-        self.limit = np.minimum(LIMIT[order], model.actuator_ctrlrange[self.motor, 1])
+        cfg = config or default_config("blind", order)
+        self.home = np.array(cfg["default_joint_pos"])
+        self.kp = np.array(cfg["stiffness"])[order]
+        self.kd = np.array(cfg["damping"])[order]
+        self.limit = np.minimum(np.array(cfg["effort_limit"])[order], model.actuator_ctrlrange[self.motor, 1])
+        action = cfg["actions"]["JointPositionAction"]
+        self.scale, self.offset = np.array(action["scale"]), np.array(action["offset"])
+        self.scales = {k: np.array(v["scale"]) for k, v in cfg["observations"].items()}
         self.d.qpos[2] = .8
         self.d.qpos[self.q] = self.home
         self.last = np.zeros(29)
@@ -136,12 +113,16 @@ class Simulation:
     def observe(self, role, cmd):
         d = self.d
         rot = d.body("pelvis").xmat.reshape(3, 3)
-        terms = (d.qvel[3:6] * .2, -rot[2], cmd, d.qpos[self.q] - self.home,
-                 d.qvel[self.v] * .05, self.last)
+        terms = dict(base_ang_vel=d.qvel[3:6], projected_gravity=-rot[2], velocity_commands=cmd,
+                     joint_pos_rel=d.qpos[self.q] - self.home, joint_vel_rel=d.qvel[self.v], last_action=self.last)
+        scales = self.scales
         if role == "teacher":
-            return (np.concatenate((rot.T @ d.qvel[:3], *terms, self.heights())),)
+            terms = dict(base_lin_vel=rot.T @ d.qvel[:3], **terms, terrain=self.heights())
+        values = np.concatenate([np.asarray(value) * scales.get(key, 1.) for key, value in terms.items()])
+        if role == "teacher":
+            return (values,)
         # Isaac Lab flattens each term's five samples before concatenation.
-        states = history(self.states, np.concatenate(terms))
+        states = history(self.states, values)
         obs = np.concatenate([a.ravel() for a in np.split(states, [3, 6, 9, 38, 67], axis=1)])
         if role == "student":
             return obs, history(self.frames, self.depth() / 3).ravel()
@@ -151,7 +132,7 @@ class Simulation:
         if action.shape != (29,) or not np.isfinite(action).all():
             raise ValueError("Expected 29 finite actions")
         self.last = action.copy()
-        target = self.home + .25 * action
+        target = self.offset + self.scale * action
         for _ in range(round(DT / self.m.opt.timestep)):
             torque = self.kp * (target - self.d.qpos[self.q]) - self.kd * self.d.qvel[self.v]
             self.d.ctrl[self.motor] = torque.clip(-self.limit, self.limit)
@@ -159,15 +140,3 @@ class Simulation:
         mj.mj_forward(self.m, self.d)
         if not np.isfinite(self.d.qpos).all() or any(w.number for w in self.d.warning):
             raise RuntimeError(f"MuJoCo simulation warning at t={self.d.time:.3f}")
-
-
-def load_policy(role, path):
-    metadata = path.with_name("joint_names.json")
-    if role != "student":
-        return load_actor(path, 286 if role == "teacher" else 480, "cpu"), policy_order(metadata)
-    state = torch.load(path, map_location="cpu", weights_only=False)
-    if "student" not in state:
-        raise ValueError("Expected a distilled student checkpoint")
-    student = DepthStudent()
-    student.load_state_dict(state["student"])
-    return student.eval(), policy_order(metadata, state.get("joints"))

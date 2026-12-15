@@ -30,7 +30,7 @@ git clone https://github.com/unitreerobotics/unitree_ros.git
 cd bilnd_depth_lab
 export UNITREE_ROS_DIR="$(cd ../unitree_ros && pwd)"
 
-python -m pip install "rsl-rl-lib==2.3.3" tensorboard trimesh
+python -m pip install "rsl-rl-lib==2.3.3" tensorboard trimesh -r requirements-deploy.txt
 bash bilnd_depth_lab.sh install
 ```
 
@@ -156,9 +156,49 @@ Choose a difficulty from 0 to 8. A fixed level and seed reproduce the same terra
 
 Recording stops at the finish line, on episode termination, on leaving the course, on dropping below the track height threshold or at the step limit. The terminal reports the reason and the last recorded position. Reaching the finish measures base displacement only. The script does not count individual foot contacts or splice retries together.
 
+## Policy export
+
+Training saves the nominal Isaac Lab configuration in `deployment.json` beside the
+checkpoints. At the end of each PPO stage or Student run, the final checkpoint
+is exported to `deploy/<checkpoint stem>/` inside that run. The original
+`.pt` files remain available for playback and resuming training.
+
+- `exported/policy.onnx` returns 29 raw actions. The Student graph includes its
+  trained proprioception normalizer and depth encoder.
+- `params/deploy.yaml` stores the joint map, control period, PD gains, torque
+  limits, action offsets and scales, observation history and model checksum.
+  Gains and torque limits follow SDK order. Joint targets follow policy order.
+
+The layout follows [Unitree RL Lab](https://github.com/unitreerobotics/unitree_rl_lab/blob/main/source/unitree_rl_lab/unitree_rl_lab/utils/export_deploy_cfg.py).
+This project's MuJoCo runner handles the extra terrain and depth inputs.
+The stock Unitree C++ controller would need corresponding sensor adapters.
+
+To export existing checkpoints, set `BLIND`, `TEACHER` and `STUDENT` to trusted
+checkpoint paths and run the commands below. Each explicit output directory
+holds one policy. Reusing it replaces the previous export.
+
+```bash
+python -m pip install -r requirements-deploy.txt
+bash bilnd_depth_lab.sh export --role blind --checkpoint "$BLIND" --output deploy/blind
+bash bilnd_depth_lab.sh export --role teacher --checkpoint "$TEACHER" --output deploy/teacher
+bash bilnd_depth_lab.sh export --role student --checkpoint "$STUDENT" --output deploy/student
+```
+
+The exporter checks the ONNX graph and compares four batches against PyTorch
+on CPU before writing either file. If automatic export fails, resolve the
+reported error and rerun the export command using the saved checkpoint.
+For legacy runs without `deployment.json`, the runner uses project defaults.
+Keep `joint_names.json` with old PPO checkpoints when available.
+
+| Role | ONNX inputs, float32 | Output |
+| --- | --- | --- |
+| Blind | `obs [1,480]` | `actions [1,29]` |
+| Teacher | `obs [1,286]` | `actions [1,29]` |
+| Student | `obs [1,480]`, `depth [1,7296]` | `actions [1,29]` |
+
 ## Isaac Lab to MuJoCo
 
-Replay the original PyTorch checkpoints with the G1 model from
+Replay PyTorch checkpoints or ONNX exports with the G1 model from
 [unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco/tree/main/unitree_robots/g1).
 The Python runner uses the [Unitree RL Lab G1 joint map](https://github.com/unitreerobotics/unitree_rl_lab/blob/main/deploy/robots/g1_29dof/config/policy/velocity/v0/params/deploy.yaml)
 and this project's neutral pose, gains, torque limits and action scale.
@@ -181,6 +221,15 @@ Start on flat ground in the desktop viewer. Pass a trusted local checkpoint.
 bash bilnd_depth_lab.sh sim2sim --role blind --checkpoint "$BLIND" --vx 0.5
 bash bilnd_depth_lab.sh sim2sim --role teacher --checkpoint "$TEACHER" --vx 0.5
 bash bilnd_depth_lab.sh sim2sim --role student --checkpoint "$STUDENT" --vx 0.5
+```
+
+To run an exported policy, pass its ONNX path. Keep the sibling
+`exported/` and `params/` directories together. The loader checks the role,
+joint order, tensor shapes and SHA-256 digest before starting MuJoCo.
+
+```bash
+bash bilnd_depth_lab.sh sim2sim --role student --checkpoint deploy/student/exported/policy.onnx \
+    --terrain course --level 5 --vx 0.5 --headless --video
 ```
 
 To record all three runs on the same 17 m course on a Linux GPU server:

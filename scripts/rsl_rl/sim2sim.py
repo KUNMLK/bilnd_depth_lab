@@ -51,12 +51,13 @@ def run(args):
     import numpy as np
     import torch
     from bilnd_depth_lab import course
-    from bilnd_depth_lab.sim2sim import DT, Simulation, scene, load_policy
+    from bilnd_depth_lab.sim2sim import DT, Simulation, scene
+    from bilnd_depth_lab.deployment import load_policy
 
     torch.set_num_threads(1)
-    actor, order = load_policy(args.role, args.checkpoint)
+    actor, config = load_policy(args.role, args.checkpoint)
     model = scene(args.mujoco_dir, args.terrain, args.level, args.seed)
-    sim = Simulation(model, order)
+    sim = Simulation(model, config["joint_ids_map"], config)
     d = sim.d
     cmd = np.array([args.vx, args.vy, args.yaw])
     track = args.terrain == "course"

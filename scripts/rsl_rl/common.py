@@ -139,11 +139,15 @@ def run(mode, args, app):
             (log / "args.json").write_text(json.dumps(vars(args), indent=2, default=str))
             names = list(env.unwrapped.scene["robot"].joint_names)
             (log / "joint_names.json").write_text(json.dumps(names, indent=2))
+            from bilnd_depth_lab.deployment import training_config, export_bundle
+            config = training_config(env.unwrapped, role.lower())
+            (log / "deployment.json").write_text(json.dumps(config, indent=2))
             from isaaclab.utils.io import dump_yaml
             dump_yaml(str(log / "env.yaml"), cfg)
             if role == "Student":
                 from bilnd_depth_lab.distill import train_student
                 train_student(env, args, log)
+                final = max(log.glob("student_*.pt"), key=lambda p: int(p.stem.split("_")[-1]))
             else:
                 from rsl_rl.runners import OnPolicyRunner
                 agent = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
@@ -158,12 +162,18 @@ def run(mode, args, app):
                     env.unwrapped._g1_resume_steps = runner.current_learning_iteration * agent.num_steps_per_env
                     env.reset()
                 runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)
+                final = log / f"model_{runner.current_learning_iteration}.pt"
                 if args.checkpoint_out:
-                    final = log / f"model_{runner.current_learning_iteration}.pt"
                     if not final.is_file():
                         raise FileNotFoundError(final)
                     args.checkpoint_out.write_text(str(final.resolve()))
-            print("Saved", log.resolve())
+            print("Saved", log.resolve(), flush=True)
+            try:
+                export_bundle(role.lower(), final)
+            except Exception:
+                traceback.print_exc()
+                print(f"ONNX export failed. Checkpoint retained. Install requirements-deploy.txt and retry "
+                      f"with bash bilnd_depth_lab.sh export --role {role.lower()} --checkpoint {final}", flush=True)
             return
         if role == "Student":
             actor = DepthStudent().to(env.device).eval()
